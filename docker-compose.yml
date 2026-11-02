@@ -13,4 +13,4 @@ services:
       - ./bin/sync.sh:/usr/local/bin/sync.sh:ro
     environment:
       - SYNC_INTERVAL=${SYNC_INTERVAL:-1800}
-      - BACKUP_KEEP=${BACKUP_KEEP:-50}
+      - BACKUP_KEEP=${BACKUP_KEEP:-600}

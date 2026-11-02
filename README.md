@@ -151,7 +151,7 @@ make restore DB=<database>
 | Variable | Required | Default | Description |
 | --- | --- | --- | --- |
 | `SYNC_INTERVAL` | No | `1800` | Seconds between sync cycles. 30 minutes. Set it in the environment before `make start`. [`docker-compose.yml`](docker-compose.yml) passes it to [`bin/entrypoint.sh`](bin/entrypoint.sh). |
-| `BACKUP_KEEP` | No | `50` | Auto-sync commits kept in git history. Older ones are folded away, and their dumps survive only in the commit after them. Set it in the environment before `make start`, like `SYNC_INTERVAL`. |
+| `BACKUP_KEEP` | No | `600` | Auto-sync commits kept in git history. Older ones are folded away, and their dumps survive only in the commit after them. Set it in the environment before `make start`, like `SYNC_INTERVAL`. |
 
 ```bash
 SYNC_INTERVAL=300 make start

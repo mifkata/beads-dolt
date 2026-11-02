@@ -224,7 +224,7 @@ flush_dolt() {
 }
 
 fold_history() {
-    local keep=${BACKUP_KEEP:-50} commit tree parent="" old msg
+    local keep=${BACKUP_KEEP:-600} commit tree parent="" old msg
     local -a autos
     local -A drop=()
     if ! [[ "$keep" =~ ^[1-9][0-9]*$ ]]; then
