@@ -4,7 +4,7 @@ Dolt server that stores one Beads database per project and pushes changes to Git
 
 Fork this repository for your own server and keep that fork private. Once the server is running, its git history contains an SQL dump of every database. This repository does not.
 
-It runs in Docker and checks for changes every six hours.
+It runs in Docker and checks for changes every 30 minutes.
 
 ## 📑 Contents
 
@@ -150,7 +150,7 @@ make restore DB=<database>
 
 | Variable | Required | Default | Description |
 | --- | --- | --- | --- |
-| `SYNC_INTERVAL` | No | `21600` | Seconds between sync cycles. Six hours. Set it in the environment before `make start`. [`docker-compose.yml`](docker-compose.yml) passes it to [`bin/entrypoint.sh`](bin/entrypoint.sh). |
+| `SYNC_INTERVAL` | No | `1800` | Seconds between sync cycles. 30 minutes. Set it in the environment before `make start`. [`docker-compose.yml`](docker-compose.yml) passes it to [`bin/entrypoint.sh`](bin/entrypoint.sh). |
 | `BACKUP_KEEP` | No | `50` | Auto-sync commits kept in git history. Older ones are folded away, and their dumps survive only in the commit after them. Set it in the environment before `make start`, like `SYNC_INTERVAL`. |
 
 ```bash
