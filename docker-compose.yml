@@ -11,6 +11,9 @@ services:
       - .ssh:/home/dev/.ssh
       - ./bin/entrypoint.sh:/usr/local/bin/entrypoint.sh:ro
       - ./bin/sync.sh:/usr/local/bin/sync.sh:ro
+    env_file:
+      - path: .env
+        required: false
     environment:
       - SYNC_INTERVAL=${SYNC_INTERVAL:-1800}
       - BACKUP_KEEP=${BACKUP_KEEP:-600}

@@ -28,14 +28,16 @@ chmod 700 /home/dev/.ssh-run
 find /home/dev/.ssh-run -type f -name 'id_*' ! -name '*.pub' -exec chmod 600 {} +
 chmod 644 /home/dev/.ssh-run/known_hosts 2>/dev/null || true
 
-if ! gosu dev bash -c 'for k in /home/dev/.ssh-run/id_ed25519 /home/dev/.ssh-run/id_rsa /home/dev/.ssh-run/id_ecdsa; do [ -r "$k" ] && exit 0; done; exit 1'; then
-    echo "WARNING: no SSH private key in /home/dev/.ssh — git push will fail"
-fi
-
 gosu dev git config --global user.name "dev"
 gosu dev git config --global user.email "dev@dolt.local"
 if ! gosu dev git config --global --get-all safe.directory 2>/dev/null | grep -qx '/repo'; then
     gosu dev git config --global --add safe.directory /repo
+fi
+
+if [ -n "${GITHUB_TOKEN:-}" ]; then
+    gosu dev gh auth setup-git --hostname github.com
+elif ! gosu dev bash -c 'for k in /home/dev/.ssh-run/id_ed25519 /home/dev/.ssh-run/id_rsa /home/dev/.ssh-run/id_ecdsa; do [ -r "$k" ] && exit 0; done; exit 1'; then
+    echo "WARNING: no GITHUB_TOKEN in .env and no SSH private key in .ssh — git fetch and push are skipped"
 fi
 
 cd /data

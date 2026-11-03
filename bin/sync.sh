@@ -39,6 +39,14 @@ done
 GIT_SSH_COMMAND=$(printf '%q ' "${ssh_cmd[@]}")
 export GIT_SSH_COMMAND
 
+# With a token, sync reaches GitHub over HTTPS even from an SSH origin. Scoped to
+# this process: Dolt remotes in the server keep using the SSH key.
+if [ -n "${GITHUB_TOKEN:-}" ]; then
+    export GIT_CONFIG_COUNT=2
+    export GIT_CONFIG_KEY_0=url.https://github.com/.insteadOf GIT_CONFIG_VALUE_0=git@github.com:
+    export GIT_CONFIG_KEY_1=url.https://github.com/.insteadOf GIT_CONFIG_VALUE_1=ssh://git@github.com/
+fi
+
 mysql_q() {
     mysql --protocol=TCP -h 127.0.0.1 -P 3307 -u root -N --batch "$@"
 }
@@ -308,8 +316,8 @@ ${path} (${bytes} bytes)"
         return
     fi
 
-    if [ "$key_found" -eq 0 ]; then
-        echo "[$NOW] git: no readable SSH private key — skipping fetch/push"
+    if [ -z "${GITHUB_TOKEN:-}" ] && [ "$key_found" -eq 0 ]; then
+        echo "[$NOW] git: no GITHUB_TOKEN and no readable SSH private key — skipping fetch/push"
         failed=1
         return
     fi

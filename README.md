@@ -22,32 +22,81 @@ It runs in Docker and checks for changes every 30 minutes.
 - [Git](https://git-scm.com/downloads)
 - [GNU Make](https://www.gnu.org/software/make/)
 - [Beads](https://github.com/gastownhall/beads/blob/main/docs/getting-started/installation.md) (`bd`)
-- A [GitHub SSH key](https://docs.github.com/en/authentication/connecting-to-github-with-ssh) that can push to your fork
+- A [fine-grained GitHub token](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens#creating-a-fine-grained-personal-access-token) or an [SSH key](https://docs.github.com/en/authentication/connecting-to-github-with-ssh) that can push to your fork
 
 ## 🔧 Installation
 
-1. Fork this repository and clone your fork.
+Pick how sync pushes to your Git remote, then [start the server](#start-the-server). GitHub accepts a token only over HTTPS and an SSH key only over SSH, so the clone URL and the credential go together. HTTPS with a token works for GitHub only. SSH with a key works for any Git server, such as GitHub, GitLab, or a local one. With both set, sync uses the token for GitHub URLs and the key for every other host.
+
+### Install and push via HTTPS
+
+1. Fork this repository and clone your fork over HTTPS.
+
+```bash
+git clone https://github.com/<you>/beads-dolt.git
+cd beads-dolt
+```
+
+2. Create a [fine-grained personal access token](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens#creating-a-fine-grained-personal-access-token) for your profile. Open [Generate new token](https://github.com/settings/personal-access-tokens/new), or go to **Settings** → **Developer settings** → **Personal access tokens** → **Fine-grained tokens** → **Generate new token**.
+
+| Field | Value |
+| --- | --- |
+| **Token name** | Any name, such as `beads-dolt-sync` |
+| **Expiration** | Your choice. Sync stops fetching and pushing when the token expires |
+| **Resource owner** | Your profile |
+| **Repository access** | **Only select repositories**, then your fork |
+| **Permissions** | **Contents**: **Read and write** |
+
+Click **Generate token** and copy the token.
+
+3. Create `.env` and set `GITHUB_TOKEN` to the token. Git ignores this file.
+
+```bash
+cp .env.example .env
+```
+
+[`docker-compose.yml`](docker-compose.yml) loads `.env` into the container. [`gh`](https://cli.github.com/) in the container gives the token to git over HTTPS. A GitHub clone with an SSH `origin` works too, because sync switches it to HTTPS.
+
+Continue with [Start the server](#start-the-server).
+
+### Install and push via SSH
+
+1. Fork this repository and clone your fork over SSH.
 
 ```bash
 git clone git@github.com:<you>/beads-dolt.git
 cd beads-dolt
 ```
 
-2. Put the SSH private key in `.ssh`. [`docker-compose.yml`](docker-compose.yml) mounts that directory into the container, and the sync push uses it.
+To switch an existing HTTPS clone, run `git remote set-url origin git@<host>:<owner>/<repo>.git`.
 
-3. Start the server.
+2. Create `.ssh` in the clone and copy the private key into it as `id_ed25519`, `id_rsa`, or `id_ecdsa`. The [SSH key](https://docs.github.com/en/authentication/connecting-to-github-with-ssh) must be able to push to your fork. [`docker-compose.yml`](docker-compose.yml) mounts that directory into the container, and git ignores it.
+
+3. Trust the Git server. The container trusts `github.com` and `gitlab.com`. For any other host, add its host key.
+
+```bash
+ssh-keyscan -p <port> <host> >> .ssh/known_hosts
+```
+
+`<host>` and `<port>` are the Git server's address and SSH port.
+
+Without `GITHUB_TOKEN`, sync uses the key for GitHub too. Continue with [Start the server](#start-the-server).
+
+### Start the server
+
+1. Start the server.
 
 ```bash
 make start
 ```
 
-4. Load the databases from `backups/`. A new fork has none yet, and a database the server already serves is left as it is.
+2. Load the databases from `backups/`. A new fork has none yet, and a database the server already serves is left as it is.
 
 ```bash
 make restore
 ```
 
-5. Check that the server is up.
+3. Check that the server is up.
 
 ```bash
 make test
@@ -55,7 +104,7 @@ make test
 
 This runs inside the container. A running server prints `✅ Dolt is serving on port 3307`. `make databases` lists what it is serving.
 
-6. Connect each project by following [Switch an existing project](#switch-an-existing-project). One project uses one database.
+4. Connect each project by following [Switch an existing project](#switch-an-existing-project). One project uses one database.
 
 ## 📚 Databases
 
@@ -88,7 +137,7 @@ This runs inside the container. A running server prints `✅ Dolt is serving on 
 | `make restore` | Load every database in `backups/` that the server is not serving |
 | `make restore DB=<database>` | Load one database from `backups/<database>.sql` |
 
-The targets are defined in the [`Makefile`](Makefile). [`bin/databases.sh`](bin/databases.sh) is the script behind these targets. An issue line looks like `pl-dcq [CLOSED][P2](feature): Implement Admin Worker Tasks page (pl-ri6)`. `make issues` prefixes each line with its database, as in `beads_pl/pl-dcq [CLOSED][P2](feature): Implement Admin Worker Tasks page (pl-ri6)`. `make issues DB=<database>` prints the id alone. In a terminal the id is cyan, the status is colored by state, and the type is magenta. `./bin/databases.sh issues --no-color` prints the same text in plain form, and so does a set `NO_COLOR` variable. An unknown database name prints `Database <database> was not found. Available options:` followed by that list. `make db-rename` asks which database, the new name, and an optional repository. Pressing Enter at the confirmation leaves the database unchanged. Answering `y` stops the server, renames that database's directory under `data/` and its backup under `backups/`, and starts the server. Dolt keeps the issue prefix. A repository you type is stored as `sync.remote`. `make purge` drops a single database, and only after the name you type matches it. `information_schema`, `mysql`, `performance_schema`, and `sys` are refused. It also removes that database's backup under `backups/` and Dolt's copy under `data/.dolt_dropped_databases/`, so the next sync does not commit the dropped database.
+`make purge` also deletes the database's backup under `backups/`, so `make restore` can't bring it back. `make db-rename` stops the server while it renames, and the issue prefix stays the same. To turn off colors in `make issues`, set `NO_COLOR`.
 
 | Command | Description |
 | --- | --- |
@@ -130,8 +179,13 @@ bd init --reinit-local --server --external \
 # Load the saved issues.
 bd import .beads/issues.jsonl
 bd dolt show
+```
 
-# Keep .beads/issues.jsonl updating in the project.
+After the import, `.beads/issues.jsonl` can be deleted from the project. The issues now live on this server.
+
+Optional: keep `.beads/issues.jsonl` updating in the project as an extra backup. This is not recommended, because agents can still read the exported file and waste tokens on it. The server already writes every database to `backups/`.
+
+```bash
 bd config set export.auto true
 bd config set export.git-add true
 ```
@@ -150,8 +204,11 @@ make restore DB=<database>
 
 | Variable | Required | Default | Description |
 | --- | --- | --- | --- |
-| `SYNC_INTERVAL` | No | `1800` | Seconds between sync cycles. 30 minutes. Set it in the environment before `make start`. [`docker-compose.yml`](docker-compose.yml) passes it to [`bin/entrypoint.sh`](bin/entrypoint.sh). |
-| `BACKUP_KEEP` | No | `600` | Auto-sync commits kept in git history. Older ones are folded away, and their dumps survive only in the commit after them. Set it in the environment before `make start`, like `SYNC_INTERVAL`. |
+| `SYNC_INTERVAL` | No | `1800` | Seconds between sync cycles. 30 minutes. [`docker-compose.yml`](docker-compose.yml) passes it to [`bin/entrypoint.sh`](bin/entrypoint.sh). |
+| `GITHUB_TOKEN` | For HTTPS | — | Fine-grained token for the git fetch and push over HTTPS. Required for [Install and push via HTTPS](#install-and-push-via-https), not used with an SSH key. Set it in `.env`. With no token and no SSH key the server runs and sync commits locally, but nothing is pushed. |
+| `BACKUP_KEEP` | No | `600` | Auto-sync commits kept in git history. Older ones are folded away, and their dumps survive only in the commit after them. |
+
+Set each variable in `.env`, starting from [`.env.example`](.env.example). A variable in the shell overrides `.env` for one run, and `make restart` applies a change.
 
 ```bash
 SYNC_INTERVAL=300 make start
@@ -184,11 +241,15 @@ SELECT * FROM dolt_remotes;
 
 The sync cycle does not pull or push Dolt remotes. Use `bd dolt push` and `bd dolt pull` from the project.
 
+`GITHUB_TOKEN` applies only to the sync. A private Dolt remote on an SSH URL uses the key in `.ssh`.
+
+An install from before token support needs `make rebuild` to add `gh` to the image.
+
 | Host | Container | Purpose |
 | --- | --- | --- |
 | `./data` | `/data` | Live databases, not committed, and server config |
 | `.` | `/repo` | Git repository, including the committed backups in `backups/` |
-| `.ssh` | `/home/dev/.ssh` | SSH key used for the Git push |
+| `.ssh` | `/home/dev/.ssh` | Optional SSH key and `known_hosts` for Git and Dolt remotes |
 | [`bin/entrypoint.sh`](bin/entrypoint.sh) | `/usr/local/bin/entrypoint.sh` | Process entrypoint |
 | [`bin/sync.sh`](bin/sync.sh) | `/usr/local/bin/sync.sh` | Sync script |
 

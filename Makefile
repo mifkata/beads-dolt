@@ -1,8 +1,3 @@
-SYNC_INTERVAL ?= 1800
-export SYNC_INTERVAL
-BACKUP_KEEP ?= 600
-export BACKUP_KEEP
-
 DB ?=
 
 .PHONY: start stop build rebuild restart shell mysql logs test databases issues stats purge db-rename restore
