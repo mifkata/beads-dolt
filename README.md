@@ -128,6 +128,7 @@ This runs inside the container. A running server prints `✅ Dolt is serving on 
 | `make shell` | Open a bash shell in the container |
 | `make mysql` | Connect to the dolt server via mysql |
 | `make logs` | Tail the sync log |
+| `make sync` | Run one sync cycle now, without waiting for `SYNC_INTERVAL`. The output also goes to the sync log |
 | `make databases` | List each database, its issue prefix, and its repository URL when one is stored |
 | `make issues` | List issues in every database |
 | `make issues DB=<database>` | List issues in one database |

@@ -1,6 +1,6 @@
 DB ?=
 
-.PHONY: start stop build rebuild restart shell mysql logs test databases issues stats purge db-rename restore
+.PHONY: start stop build rebuild restart shell mysql logs sync test databases issues stats purge db-rename restore
 
 start:
 	docker compose up -d
@@ -25,6 +25,9 @@ mysql:
 
 logs:
 	docker compose exec dolt tail -f /tmp/dolt-sync.log
+
+sync:
+	docker compose exec -T dolt bash -c 'set -o pipefail; gosu dev /usr/local/bin/sync.sh 2>&1 | tee -a /tmp/dolt-sync.log'
 
 test:
 	@ok=0; \
