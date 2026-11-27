@@ -193,7 +193,7 @@ bd config set export.git-add true
 
 ### Restore a database
 
-Each sync writes an SQL dump of every database to `backups/<database>.sql`, one row per line, and git commits only the rows that changed. Restore loads a dump into the running server, so no restart is needed. It restores the data, not the Dolt commit history.
+Each sync writes an SQL dump of every database to `backups/<database>.sql`, one `INSERT` per table with one row per line, and git commits only the rows that changed. The dump leaves out the rows of the `events` table, Beads' change log, which holds a full copy of an issue for every update and would push large databases past GitHub's 100 MB file limit. Restore loads a dump into the running server, so no restart is needed. It restores the issues, comments, labels and dependencies, but not the change log or the Dolt commit history.
 
 ```bash
 make restore DB=<database>
@@ -267,7 +267,7 @@ flowchart LR
   repo --> github[GitHub]
 ```
 
-[`bin/entrypoint.sh`](bin/entrypoint.sh) starts the SQL server on port 3307 and serves each database directory under `data/`. [`bin/sync.sh`](bin/sync.sh) runs on startup and then every `SYNC_INTERVAL` seconds. For each database it makes a Dolt commit, writes the SQL dump to `backups/<database>.sql`, and runs garbage collection. Then it commits a dirty git tree and pushes when `main` is ahead of `origin/main`. Once there are more than `BACKUP_KEEP` auto-sync commits, the oldest ones are folded into the commit after them and `main` is force-pushed. Your own commits are kept.
+[`bin/entrypoint.sh`](bin/entrypoint.sh) starts the SQL server on port 3307 and serves each database directory under `data/`. [`bin/sync.sh`](bin/sync.sh) runs on startup and then every `SYNC_INTERVAL` seconds. For each database it makes a Dolt commit, writes the SQL dump to `backups/<database>.sql`, and runs garbage collection. Then it commits a dirty git tree and pushes when `main` is ahead of `origin/main`. Once there are more than `BACKUP_KEEP` auto-sync commits, the oldest ones are folded into the commit after them and the folded history is force-pushed. Local `main` moves to it only after the push succeeds. Your own commits are kept.
 
 ## 📄 License
 

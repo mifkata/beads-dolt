@@ -47,6 +47,11 @@ if [ -n "${GITHUB_TOKEN:-}" ]; then
     export GIT_CONFIG_KEY_1=url.https://github.com/.insteadOf GIT_CONFIG_VALUE_1=ssh://git@github.com/
 fi
 
+# Packing ~100 MB dumps with git's defaults gets pack-objects killed for lack of memory.
+git_pack=(-c pack.threads=1 -c pack.windowMemory=256m)
+folded=""
+folded_from=""
+
 mysql_q() {
     mysql --protocol=TCP -h 127.0.0.1 -P 3307 -u root -N --batch "$@"
 }
@@ -166,6 +171,40 @@ update_readme_databases() {
     echo "[$NOW] readme: updated database list"
 }
 
+# Rows of the events table (bd's change log, mostly full issue copies) are left out;
+# its CREATE TABLE stays. Consecutive INSERTs into one table become one statement,
+# one row per line. A statement ends at a row-length boundary once it passes 512 KB,
+# so an unrelated row change does not move it, and always before 8 MB, under the
+# mysql client's 16 MB max_allowed_packet used by restore.
+compact_dump() {
+    awk -v skip='`events`' '
+        function close_stmt() {
+            if (pending != "") print pending ";"
+            pending = ""; head = ""; size = 0
+        }
+        /^INSERT INTO `[^`]+` \(.*\) VALUES \(/ {
+            if ($3 == skip) next
+            i = index($0, ") VALUES (")
+            h = substr($0, 1, i + 7)
+            row = substr($0, i + 9)
+            sub(/;$/, "", row)
+            if (h != head) {
+                close_stmt()
+                head = h
+                print h
+            } else {
+                print pending ","
+            }
+            pending = row
+            size += length(row) + 2
+            if ((size >= 524288 && length(row) % 32 == 0) || size >= 8388608) close_stmt()
+            next
+        }
+        { close_stmt(); print }
+        END { close_stmt() }
+    '
+}
+
 backup_dolt() {
     local db=$1 tmp out
     tmp=$(mktemp -d)
@@ -176,8 +215,14 @@ backup_dolt() {
         failed=1
         return
     fi
+    if ! compact_dump < "$tmp/dump.sql" > "$tmp/compact.sql"; then
+        echo "[$NOW] dolt: $db dump compaction failed"
+        rm -rf "$tmp"
+        failed=1
+        return
+    fi
     mkdir -p /repo/backups
-    mv "$tmp/dump.sql" "/repo/backups/$db.sql"
+    mv "$tmp/compact.sql" "/repo/backups/$db.sql"
     rm -rf "$tmp"
     if ! out=$(mysql_q --database="$db" -e "CALL DOLT_GC();" 2>&1); then
         echo "[$NOW] dolt: $db gc failed: $out"
@@ -270,7 +315,9 @@ fold_history() {
         failed=1
         return 1
     fi
-    git update-ref -m "fold auto-sync history" refs/heads/main "$parent" "$old"
+    # main moves only after the push lands: a failed push must leave main a descendant of origin/main.
+    folded=$parent
+    folded_from=$old
     echo "[$NOW] git: folded ${#drop[@]} auto-sync commit(s), keeping the newest $keep"
 }
 
@@ -363,14 +410,20 @@ ${path} (${bytes} bytes)"
     if git merge-base --is-ancestor origin/main HEAD && fold_history; then
         lease=$(git rev-parse origin/main)
         echo "[$NOW] git: force-pushing folded history"
-        if ! push_out=$(timeout 600 git push --force-with-lease="main:$lease" origin HEAD:main 2>&1); then
+        if ! push_out=$(timeout 600 git "${git_pack[@]}" push --force-with-lease="main:$lease" origin "$folded:refs/heads/main" 2>&1); then
             echo "[$NOW] git: push failed (will retry): $push_out"
             failed=1
             return
         fi
         [ -n "$push_out" ] && echo "$push_out"
+        if ! git update-ref -m "fold auto-sync history" refs/heads/main "$folded" "$folded_from"; then
+            echo "[$NOW] git: pushed folded history but main moved meanwhile — not updating main"
+            failed=1
+            return
+        fi
+        git fetch -q origin main || true
         git reflog expire --expire=now --all
-        git gc --prune=now --quiet
+        git "${git_pack[@]}" gc --prune=now --quiet
         echo "[$NOW] git: push done"
         return
     fi
@@ -390,7 +443,7 @@ ${path} (${bytes} bytes)"
     fi
 
     echo "[$NOW] git: pushing $ahead commit(s)"
-    if ! push_out=$(timeout 600 git push origin HEAD:main 2>&1); then
+    if ! push_out=$(timeout 600 git "${git_pack[@]}" push origin HEAD:main 2>&1); then
         echo "[$NOW] git: push failed (will retry): $push_out"
         failed=1
         return
