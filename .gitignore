@@ -9,3 +9,6 @@ LOCK
 
 # A .dolt directory at the repo root.
 /.dolt/
+
+# misc
+.DS_Store
