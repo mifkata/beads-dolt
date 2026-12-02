@@ -207,7 +207,6 @@ make restore DB=<database>
 | --- | --- | --- | --- |
 | `SYNC_INTERVAL` | No | `1800` | Seconds between sync cycles. 30 minutes. [`docker-compose.yml`](docker-compose.yml) passes it to [`bin/entrypoint.sh`](bin/entrypoint.sh). |
 | `GITHUB_TOKEN` | For HTTPS | — | Fine-grained token for the git fetch and push over HTTPS. Required for [Install and push via HTTPS](#install-and-push-via-https), not used with an SSH key. Set it in `.env`. With no token and no SSH key the server runs and sync commits locally, but nothing is pushed. |
-| `BACKUP_KEEP` | No | `600` | Auto-sync commits kept in git history. Older ones are folded away, and their dumps survive only in the commit after them. |
 
 Set each variable in `.env`, starting from [`.env.example`](.env.example). A variable in the shell overrides `.env` for one run, and `make restart` applies a change.
 
@@ -267,7 +266,7 @@ flowchart LR
   repo --> github[GitHub]
 ```
 
-[`bin/entrypoint.sh`](bin/entrypoint.sh) starts the SQL server on port 3307 and serves each database directory under `data/`. [`bin/sync.sh`](bin/sync.sh) runs on startup and then every `SYNC_INTERVAL` seconds. For each database it makes a Dolt commit, writes the SQL dump to `backups/<database>.sql`, and runs garbage collection. Then it commits a dirty git tree and pushes when `main` is ahead of `origin/main`. Once there are more than `BACKUP_KEEP` auto-sync commits, the oldest ones are folded into the commit after them and the folded history is force-pushed. Local `main` moves to it only after the push succeeds. Your own commits are kept.
+[`bin/entrypoint.sh`](bin/entrypoint.sh) starts the SQL server on port 3307 and serves each database directory under `data/`. [`bin/sync.sh`](bin/sync.sh) runs on startup and then every `SYNC_INTERVAL` seconds. For each database it makes a Dolt commit, writes the SQL dump to `backups/<database>.sql`, and runs garbage collection. Then it commits a dirty git tree and pushes when `main` is ahead of `origin/main`. It never force-pushes: if local `main` and `origin/main` have diverged, the cycle stops and reports it.
 
 ## 📄 License
 

@@ -5,10 +5,7 @@
 #      database the server already has open), dump it as SQL text into
 #      backups/<database>.sql, then garbage-collect it.
 #   2. Commit the git working tree if it is dirty.
-#   3. Keep the newest BACKUP_KEEP auto-sync commits: older ones are folded
-#      into the commit that follows them.
-#   4. Push to origin only when local main is ahead. After a fold the push is
-#      forced with a lease on the fetched origin/main.
+#   3. Push to origin only when local main is ahead; never force-push.
 # A failed cycle exits non-zero so the caller retries.
 
 set -u
@@ -49,8 +46,6 @@ fi
 
 # Packing ~100 MB dumps with git's defaults gets pack-objects killed for lack of memory.
 git_pack=(-c pack.threads=1 -c pack.windowMemory=256m)
-folded=""
-folded_from=""
 
 mysql_q() {
     mysql --protocol=TCP -h 127.0.0.1 -P 3307 -u root -N --batch "$@"
@@ -276,51 +271,6 @@ flush_dolt() {
     fi
 }
 
-fold_history() {
-    local keep=${BACKUP_KEEP:-600} commit tree parent="" old msg
-    local -a autos
-    local -A drop=()
-    if ! [[ "$keep" =~ ^[1-9][0-9]*$ ]]; then
-        echo "[$NOW] git: BACKUP_KEEP must be a positive number (got '$keep') — not folding"
-        return 1
-    fi
-    if [ "$(git symbolic-ref --short -q HEAD)" != "main" ] || [ -n "$(git rev-list --merges HEAD)" ]; then
-        return 1
-    fi
-    mapfile -t autos < <(git log --format='%H %s' HEAD | awk '$2 == "auto-sync:" {print $1}')
-    [ "${#autos[@]}" -gt "$keep" ] || return 1
-    for commit in "${autos[@]:$keep}"; do
-        drop[$commit]=1
-    done
-    old=$(git rev-parse HEAD)
-    while IFS= read -r commit; do
-        [ -n "${drop[$commit]:-}" ] && continue
-        tree=$(git rev-parse "$commit^{tree}")
-        msg=$(git log -1 --format=%B "$commit")
-        if ! parent=$(printf '%s\n' "$msg" | \
-            GIT_AUTHOR_NAME=$(git log -1 --format=%an "$commit") \
-            GIT_AUTHOR_EMAIL=$(git log -1 --format=%ae "$commit") \
-            GIT_AUTHOR_DATE=$(git log -1 --format=%aI "$commit") \
-            GIT_COMMITTER_NAME=$(git log -1 --format=%cn "$commit") \
-            GIT_COMMITTER_EMAIL=$(git log -1 --format=%ce "$commit") \
-            GIT_COMMITTER_DATE=$(git log -1 --format=%cI "$commit") \
-            git commit-tree "$tree" ${parent:+-p "$parent"}); then
-            echo "[$NOW] git: fold failed at $commit"
-            failed=1
-            return 1
-        fi
-    done < <(git rev-list --reverse HEAD)
-    if ! git diff --quiet "$old" "$parent"; then
-        echo "[$NOW] git: folded tree differs from HEAD — not folding"
-        failed=1
-        return 1
-    fi
-    # main moves only after the push lands: a failed push must leave main a descendant of origin/main.
-    folded=$parent
-    folded_from=$old
-    echo "[$NOW] git: folded ${#drop[@]} auto-sync commit(s), keeping the newest $keep"
-}
-
 git_sync() {
     cd /repo
     if ! git config --global --get-all safe.directory 2>/dev/null | grep -qx '/repo'; then
@@ -406,28 +356,7 @@ ${path} (${bytes} bytes)"
         return
     fi
 
-    local push_out lease
-    if git merge-base --is-ancestor origin/main HEAD && fold_history; then
-        lease=$(git rev-parse origin/main)
-        echo "[$NOW] git: force-pushing folded history"
-        if ! push_out=$(timeout 600 git "${git_pack[@]}" push --force-with-lease="main:$lease" origin "$folded:refs/heads/main" 2>&1); then
-            echo "[$NOW] git: push failed (will retry): $push_out"
-            failed=1
-            return
-        fi
-        [ -n "$push_out" ] && echo "$push_out"
-        if ! git update-ref -m "fold auto-sync history" refs/heads/main "$folded" "$folded_from"; then
-            echo "[$NOW] git: pushed folded history but main moved meanwhile — not updating main"
-            failed=1
-            return
-        fi
-        git fetch -q origin main || true
-        git reflog expire --expire=now --all
-        git "${git_pack[@]}" gc --prune=now --quiet
-        echo "[$NOW] git: push done"
-        return
-    fi
-
+    local push_out
     local ahead
     ahead=$(git rev-list --count origin/main..HEAD 2>/dev/null || echo "")
     if [ -z "$ahead" ]; then
