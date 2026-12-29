@@ -2,9 +2,9 @@
 
 Dolt server that stores one Beads database per project and pushes changes to GitHub.
 
-Fork this repository for your own server and keep that fork private. Once the server is running, its git history contains an SQL dump of every database. This repository does not.
+It runs in Docker and checks for changes every 30 minutes by default.
 
-It runs in Docker and checks for changes every 30 minutes.
+Fork this repository for your own server and keep that fork private. Once the server is running, its git history contains an SQL dump of every database. This repository does not.
 
 ## 📑 Contents
 
@@ -49,10 +49,10 @@ cd beads-dolt
 
 Click **Generate token** and copy the token.
 
-3. Create `.env` and set `GITHUB_TOKEN` to the token. Git ignores this file.
+3. Run `make setup` and paste the token when it asks for `GITHUB_TOKEN`. Enter keeps every other value. It writes `.env`, which git ignores.
 
 ```bash
-cp .env.example .env
+make setup
 ```
 
 [`docker-compose.yml`](docker-compose.yml) loads `.env` into the container. [`gh`](https://cli.github.com/) in the container gives the token to git over HTTPS. A GitHub clone with an SSH `origin` works too, because sync switches it to HTTPS.
@@ -70,7 +70,7 @@ cd beads-dolt
 
 To switch an existing HTTPS clone, run `git remote set-url origin git@<host>:<owner>/<repo>.git`.
 
-2. Create `.ssh` in the clone and copy the private key into it as `id_ed25519`, `id_rsa`, or `id_ecdsa`. The [SSH key](https://docs.github.com/en/authentication/connecting-to-github-with-ssh) must be able to push to your fork. [`docker-compose.yml`](docker-compose.yml) mounts that directory into the container, and git ignores it.
+2. Create `.ssh` in the clone and copy the private key into it as `id_ed25519`, `id_rsa`, or `id_ecdsa`. The [SSH key](https://docs.github.com/en/authentication/connecting-to-github-with-ssh) must be able to push to your fork and have no passphrase, because sync cannot ask for one. [`docker-compose.yml`](docker-compose.yml) mounts that directory into the container, and git ignores it. To keep the key in another directory, set [`SSH_DIR`](#-configuration).
 
 3. Trust the Git server. The container trusts `github.com` and `gitlab.com`. For any other host, add its host key.
 
@@ -90,25 +90,27 @@ Without `GITHUB_TOKEN`, sync uses the key for GitHub too. Continue with [Start t
 make start
 ```
 
-2. Load the databases from `backups/`. A new fork has none yet, and a database the server already serves is left as it is.
-
-```bash
-make restore
-```
-
-3. Check that the server is up.
+2. Check that the server is up. Restore fails while the server is still starting.
 
 ```bash
 make test
 ```
 
-This runs inside the container. A running server prints `✅ Dolt is serving on port 3307`. `make databases` lists what it is serving.
+This runs inside the container. A running server prints `✅ Dolt is serving on port 3307`, or the port set in `DOLT_PORT`.
+
+3. Load the databases from `backups/`. A new fork has none yet, and a database the server already serves is left as it is.
+
+```bash
+make restore
+```
+
+`make list` lists what the server is serving. The next sync adds the restored databases to the table under [Databases](#-databases).
 
 4. Connect each project by following [Switch an existing project](#switch-an-existing-project). One project uses one database.
 
 ## 📚 Databases
 
-[`bin/sync.sh`](bin/sync.sh) rewrites the table between the markers from the databases this server is serving. A repository is filled in from the first value it finds: `sync.remote`, `github.repo`, `gitlab.repo`, a Dolt remote named `origin`, a route, or a repo path. Edit the text outside the markers. The next sync replaces the table.
+[`bin/sync.sh`](bin/sync.sh) rewrites the table between the markers from the Beads databases this server is serving. Only a database with an `issue_prefix` in its `config` table is listed, committed and backed up. A repository is filled in from the first value it finds: `sync.remote`, `github.repo`, `gitlab.repo`, a Dolt remote named `origin`, a route, or a repo path. Edit the text outside the markers. The next sync replaces the table.
 
 <!-- databases:start -->
 | Database | Issue prefix | Repository |
@@ -119,22 +121,24 @@ This runs inside the container. A running server prints `✅ Dolt is serving on 
 
 | Command | Description |
 |---------|-------------|
+| `make` / `make help` | List every command and its arguments |
+| `make setup` | Write `.env`. Asks for each [setting](#-configuration) and keeps the current value on Enter |
 | `make start` | Start the server in the background |
 | `make test` | Check that the server is accepting connections |
 | `make stop` | Stop and remove the container |
 | `make build` | Build the Docker image |
-| `make rebuild` | Build from scratch (no cache) |
+| `make rebuild` | Build from scratch (no cache), then start |
 | `make restart` | Stop then start |
 | `make shell` | Open a bash shell in the container |
 | `make mysql` | Connect to the dolt server via mysql |
 | `make logs` | Tail the sync log |
 | `make sync` | Run one sync cycle now, without waiting for `SYNC_INTERVAL`. The output also goes to the sync log |
-| `make databases` | List each database, its issue prefix, and its repository URL when one is stored |
+| `make list` | List each database, its issue prefix, and its repository URL when one is stored |
 | `make issues` | List issues in every database |
 | `make issues DB=<database>` | List issues in one database |
 | `make stats` | Print a table of issue counts for every database, by status, priority, and total |
 | `make purge DB=<database>` | Drop one database after you type its name |
-| `make db-rename` | Ask which database to rename, the new name, and an optional repository. Confirmation defaults to no |
+| `make db-rename FROM=<database> TO=<new name> [REPO=<url>]` | Rename a database (`beads_` is added to the new name when missing), and optionally set its repository, after a confirmation that defaults to no |
 | `make restore` | Load every database in `backups/` that the server is not serving |
 | `make restore DB=<database>` | Load one database from `backups/<database>.sql` |
 
@@ -159,7 +163,7 @@ bd export --all -o .beads/issues.jsonl
 git add .beads/issues.jsonl
 git commit -m "backup beads issues before moving to the dolt server"
 
-# Project names. Use host.docker.internal for SERVER_HOST from another container.
+# Project names. For SERVER_HOST from another container, see Configuration.
 PREFIX=$(bd config get issue_prefix)
 DB_PREFIX=beads_
 DATABASE="${DB_PREFIX}${PREFIX}"
@@ -193,22 +197,36 @@ bd config set export.git-add true
 
 ### Restore a database
 
-Each sync writes an SQL dump of every database to `backups/<database>.sql`, one `INSERT` per table with one row per line, and git commits only the rows that changed. The dump leaves out the rows of the `events` table, Beads' change log, which holds a full copy of an issue for every update and would push large databases past GitHub's 100 MB file limit. Restore loads a dump into the running server, so no restart is needed. It restores the issues, comments, labels and dependencies, but not the change log or the Dolt commit history.
+Each sync writes an SQL dump of every changed database to `backups/<database>.sql`, with one row per line in `INSERT` statements that are split when they grow large, and git commits only the rows that changed. The dump leaves out the rows of the `events` table, Beads' change log, which holds a full copy of an issue for every update and would push large databases past GitHub's 100 MB file limit. Restore loads a dump into the running server, so no restart is needed. It restores the issues, comments, labels and dependencies, but not the change log or the Dolt commit history.
 
 ```bash
 make restore DB=<database>
 ```
 
-`<database>` is a file name under `backups/` without `.sql`, such as `beads_pl`. A database the server already serves is refused with `Database <database> is already served. Not restored.` Drop it first with `make purge DB=<database>` only if the backup should replace it, because purge also deletes `backups/<database>.sql`. Copy that file out of the way before the purge. A name with no backup prints `No backup for <database> under backups/.`
+`<database>` is a file name under `backups/` without `.sql`, such as `beads_myproject`. A database the server already serves is refused with `Database <database> is already served. Not restored.` Drop it first with `make purge DB=<database>` only if the backup should replace it, because purge also deletes `backups/<database>.sql`. Copy that file out of the way before the purge, and copy it back before the restore. A name with no backup prints `No backup for <database> under <path>/backups.`
 
 ## 🔩 Configuration
 
 | Variable | Required | Default | Description |
 | --- | --- | --- | --- |
-| `SYNC_INTERVAL` | No | `1800` | Seconds between sync cycles. 30 minutes. [`docker-compose.yml`](docker-compose.yml) passes it to [`bin/entrypoint.sh`](bin/entrypoint.sh). |
-| `GITHUB_TOKEN` | For HTTPS | — | Fine-grained token for the git fetch and push over HTTPS. Required for [Install and push via HTTPS](#install-and-push-via-https), not used with an SSH key. Set it in `.env`. With no token and no SSH key the server runs and sync commits locally, but nothing is pushed. |
+| `GITHUB_TOKEN` | For HTTPS | — | Fine-grained token for the git fetch and push over HTTPS. Required for [Install and push via HTTPS](#install-and-push-via-https), not needed with an SSH key. When it is set, sync uses it for GitHub even if a key exists. With no token and no SSH key the server runs and sync commits locally, but nothing is pushed. |
+| `DOLT_DATA_DIR` | No | `./data` | Host directory for the live databases, such as `/var/lib/dolt/data` on a dedicated partition. It must exist and be writable by uid 1000, otherwise the server does not start. Changing it does not move existing databases. A directory inside this clone other than `./data` must be added to `.gitignore`, otherwise sync commits and pushes the databases. |
+| `BACKUP_REPO_DIR` | No | `.` | Host git repository that sync commits and pushes. It must be writable by uid 1000, otherwise sync cannot write the backups or commit. It holds `backups/<database>.sql`, and `make restore`, `make purge` and `make db-rename` use the backups there. A repository other than this clone gets the databases table only if its `README.md` has the `databases:start` and `databases:end` markers. |
+| `SSH_DIR` | No | `./.ssh` | Host directory with the SSH private key and `known_hosts` for Git and Dolt remotes. A directory inside this clone other than `./.ssh` must be added to `.gitignore`, otherwise sync commits and pushes the key. |
+| `ENTRYPOINT_SCRIPT` | No | `./bin/entrypoint.sh` | Host file that runs as the container's entrypoint. The server does not start when it is missing. |
+| `SYNC_SCRIPT` | No | `./bin/sync.sh` | Host file that runs as the sync. The server does not start when it is missing. |
+| `TMP_SIZE` | No | `2g` | Size of the container's `/tmp`, a RAM mount where sync prepares the dumps. |
+| `DOLT_BIND_ADDRESS` | No | `127.0.0.1` | Host address the server is published on. The server's `root` user has no password, so any other address, such as `0.0.0.0`, opens every database to the network. |
+| `DOLT_PORT` | No | `3307` | Host port the server is published on. Inside the container the server stays on `3307`. |
+| `CONTAINER_NAME` | No | `beads_dolt` | Name of the container. |
+| `COMMIT_NAME` | No | `dev` | Author name of the sync's git commits. |
+| `COMMIT_EMAIL` | No | `dev@dolt.local` | Author email of the sync's git commits. |
+| `DOLT_LOGLEVEL` | No | `warning` | Server log level: `trace`, `debug`, `info`, `warning`, `error` or `fatal`. |
+| `SYNC_INTERVAL` | No | `1800` | Seconds between sync cycles. 30 minutes. |
 
-Set each variable in `.env`, starting from [`.env.example`](.env.example). A variable in the shell overrides `.env` for one run, and `make restart` applies a change.
+`make setup` writes every variable to `.env`. It asks for each one, shows the current value (the token only as set or empty), and keeps it on Enter. Without a terminal, or as `./bin/setup.sh --defaults`, it asks nothing: it keeps what `.env` holds and takes the default from [`.env.example`](.env.example) for the rest. A relative path starts at this clone.
+
+In a terminal, `make setup` offers to create a missing `DOLT_DATA_DIR`. It creates a missing `SSH_DIR` and warns about settings that stop the server or the push. A variable in the shell overrides `.env` for one run, except `GITHUB_TOKEN`, which the container reads only from `.env`. `make restart` applies a change.
 
 ```bash
 SYNC_INTERVAL=300 make start
@@ -216,13 +234,11 @@ SYNC_INTERVAL=300 make start
 
 `SYNC_SCHEDULE` is ignored.
 
-The server listens on port `3307`. To change it, edit the port in [`docker-compose.yml`](docker-compose.yml), [`bin/entrypoint.sh`](bin/entrypoint.sh), and [`bin/sync.sh`](bin/sync.sh).
+The server takes its settings from the `dolt sql-server` flags in [`bin/entrypoint.sh`](bin/entrypoint.sh). Dolt writes a `config.yaml` into the data directory when there is none, but the server does not read it.
 
-On startup the server writes `data/config.yaml`. That file holds logging, TLS, and the other [Dolt server configuration](https://docs.dolthub.com/sql-reference/server/configuration) options.
+To change another setting, such as TLS, uncomment and set its lines in that `config.yaml`, together with the listener's `host: 0.0.0.0` and `port: 3307`, and add `--config config.yaml` to the `dolt sql-server` line. The server then takes every setting from that file and ignores the other flags, `DOLT_LOGLEVEL` included. `make restart` applies it. The full option list is the [Dolt server configuration](https://docs.dolthub.com/sql-reference/server/configuration).
 
-The commit author is `dev <dev@dolt.local>`. Change the `dolt config` lines in the [`Dockerfile`](Dockerfile) and rebuild.
-
-From another container, Docker already resolves `host.docker.internal` to this machine:
+From another container on Docker Desktop, use `host.docker.internal`, which Docker resolves to this machine:
 
 ```bash
 bd dolt set host host.docker.internal
@@ -230,6 +246,8 @@ bd dolt set port 3307
 bd dolt set user root
 bd dolt set database <database>
 ```
+
+On Linux, a container does not reach a port published on `127.0.0.1` that way. Run that container on the host network, with `docker run --network host` or `network_mode: host` in Compose, and keep host `127.0.0.1`.
 
 Add a Dolt remote through the running server. `<remote-url>` is an address such as `https://doltremoteapi.dolthub.com/<org>/<database>` or `ssh://git@github.com:<org>/<database>.git`.
 
@@ -241,17 +259,17 @@ SELECT * FROM dolt_remotes;
 
 The sync cycle does not pull or push Dolt remotes. Use `bd dolt push` and `bd dolt pull` from the project.
 
-`GITHUB_TOKEN` applies only to the sync. A private Dolt remote on an SSH URL uses the key in `.ssh`.
+`GITHUB_TOKEN` applies only to the sync. A private Dolt remote on an SSH URL uses the key in `.ssh`. It reads `known_hosts` from that directory only, so add the server's host key there, also for `github.com` and `gitlab.com`.
 
-An install from before token support needs `make rebuild` to add `gh` to the image.
+An existing install needs `make rebuild` after an update that changes the [`Dockerfile`](Dockerfile), such as the one that added `gh` or the one that turned off usage metrics.
 
 | Host | Container | Purpose |
 | --- | --- | --- |
-| `./data` | `/data` | Live databases, not committed, and server config |
-| `.` | `/repo` | Git repository, including the committed backups in `backups/` |
-| `.ssh` | `/home/dev/.ssh` | Optional SSH key and `known_hosts` for Git and Dolt remotes |
-| [`bin/entrypoint.sh`](bin/entrypoint.sh) | `/usr/local/bin/entrypoint.sh` | Process entrypoint |
-| [`bin/sync.sh`](bin/sync.sh) | `/usr/local/bin/sync.sh` | Sync script |
+| `DOLT_DATA_DIR`, or `./data` | `/data` | Live databases, not committed, with `config.yaml` and the sync log and state in `.sync` |
+| `BACKUP_REPO_DIR`, or `.` | `/repo` | Git repository, including the committed backups in `backups/` |
+| `SSH_DIR`, or `./.ssh` | `/home/dev/.ssh` | Optional SSH key and `known_hosts` for Git and Dolt remotes |
+| `ENTRYPOINT_SCRIPT`, or [`bin/entrypoint.sh`](bin/entrypoint.sh) | `/usr/local/bin/entrypoint.sh` | Process entrypoint, read-only |
+| `SYNC_SCRIPT`, or [`bin/sync.sh`](bin/sync.sh) | `/usr/local/bin/sync.sh` | Sync script, read-only |
 
 ## 🧱 Architecture
 
@@ -266,7 +284,13 @@ flowchart LR
   repo --> github[GitHub]
 ```
 
-[`bin/entrypoint.sh`](bin/entrypoint.sh) starts the SQL server on port 3307 and serves each database directory under `data/`. [`bin/sync.sh`](bin/sync.sh) runs on startup and then every `SYNC_INTERVAL` seconds. For each database it makes a Dolt commit, writes the SQL dump to `backups/<database>.sql`, and runs garbage collection. Then it commits a dirty git tree and pushes when `main` is ahead of `origin/main`. It never force-pushes: if local `main` and `origin/main` have diverged, the cycle stops and reports it.
+[`bin/entrypoint.sh`](bin/entrypoint.sh) starts the SQL server on port 3307 and serves each database directory under `/data`, which is `DOLT_DATA_DIR` on the host. [`bin/sync.sh`](bin/sync.sh) runs on startup and then every `SYNC_INTERVAL` seconds. For each Beads database it makes a Dolt commit and writes the SQL dump to `backups/<database>.sql` if the database changed since the last dump. Dolt collects its own garbage. The sync log and this state are in `/data/.sync`, and the log rotates past 10 MB. Dumps are prepared in `/tmp`, a RAM mount of `TMP_SIZE`, 2 GB by default.
+
+Then sync commits every change in the repository that git does not ignore. It commits and pushes nothing while such a file is 100 MB or more. It skips the commit and retries on the next cycle when git's index has lost tracked files that `.gitignore` matches and that are still on disk.
+
+It pushes when `main` is ahead of `origin/main`, and updates `main` when only `origin/main` has new commits. It never force-pushes: if local `main` and `origin/main` have diverged, the cycle stops and reports it. Last, it packs git's loose objects once they pass 64 MB, at most every 6 hours.
+
+Stopping the container ends a running cycle, and the cycle at the next start does the remaining work. The image turns off Dolt usage metrics and `gh` telemetry: nothing reports usage.
 
 ## 📄 License
 
