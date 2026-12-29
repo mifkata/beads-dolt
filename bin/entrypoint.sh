@@ -28,8 +28,10 @@ chmod 700 /home/dev/.ssh-run
 find /home/dev/.ssh-run -type f -name 'id_*' ! -name '*.pub' -exec chmod 600 {} +
 chmod 644 /home/dev/.ssh-run/known_hosts 2>/dev/null || true
 
-gosu dev git config --global user.name "dev"
-gosu dev git config --global user.email "dev@dolt.local"
+COMMIT_NAME=${COMMIT_NAME:-dev}
+COMMIT_EMAIL=${COMMIT_EMAIL:-dev@dolt.local}
+gosu dev git config --global user.name "$COMMIT_NAME"
+gosu dev git config --global user.email "$COMMIT_EMAIL"
 if ! gosu dev git config --global --get-all safe.directory 2>/dev/null | grep -qx '/repo'; then
     gosu dev git config --global --add safe.directory /repo
 fi
@@ -37,17 +39,31 @@ fi
 if [ -n "${GITHUB_TOKEN:-}" ]; then
     gosu dev gh auth setup-git --hostname github.com
 elif ! gosu dev bash -c 'for k in /home/dev/.ssh-run/id_ed25519 /home/dev/.ssh-run/id_rsa /home/dev/.ssh-run/id_ecdsa; do [ -r "$k" ] && exit 0; done; exit 1'; then
-    echo "WARNING: no GITHUB_TOKEN in .env and no SSH private key in .ssh — git fetch and push are skipped"
+    echo "WARNING: no GITHUB_TOKEN in .env and no SSH private key in SSH_DIR — git fetch and push are skipped"
 fi
 
+# Outside /tmp, which is a RAM mount: the sync log and the per-database sync state.
+STATE_DIR=/data/.sync
+LOG=$STATE_DIR/sync.log
+gosu dev mkdir -p "$STATE_DIR"
+
 cd /data
-gosu dev dolt sql-server --host 0.0.0.0 --port 3307 &
+gosu dev dolt config --global --add user.name "$COMMIT_NAME" >/dev/null
+gosu dev dolt config --global --add user.email "$COMMIT_EMAIL" >/dev/null
+gosu dev dolt sql-server --host 0.0.0.0 --port 3307 --loglevel "${DOLT_LOGLEVEL:-warning}" &
 DOLT_PID=$!
 SLEEP_PID=
+SYNC_PID=
+STOPPING=
 
 stop() {
+    STOPPING=1
     if [ -n "${SLEEP_PID}" ]; then
         kill "$SLEEP_PID" 2>/dev/null || true
+    fi
+    # The cycle is its own process group, so git gets SIGTERM too and removes its lock files.
+    if [ -n "${SYNC_PID}" ]; then
+        kill -TERM -- "-$SYNC_PID" 2>/dev/null || true
     fi
     if [ -n "${DOLT_PID}" ]; then
         kill "$DOLT_PID" 2>/dev/null || true
@@ -71,10 +87,24 @@ mysql --protocol=TCP -h 127.0.0.1 -P 3307 -u root -e "
 
 echo "sync interval: ${INTERVAL}s"
 
-while kill -0 "$DOLT_PID" 2>/dev/null; do
+while [ -z "$STOPPING" ] && kill -0 "$DOLT_PID" 2>/dev/null; do
     cycle_start=$(date +%s)
-    if ! gosu dev /usr/local/bin/sync.sh 2>&1 | tee -a /tmp/dolt-sync.log; then
-        echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] sync cycle failed — will retry" | tee -a /tmp/dolt-sync.log
+    if [ "$(stat -c %s "$LOG" 2>/dev/null || echo 0)" -gt 10485760 ]; then
+        mv -f "$LOG" "$LOG.1"
+    fi
+    # In the background: bash runs a trap only between foreground commands, and a cycle can outlast the stop timeout.
+    setsid bash -c 'set -o pipefail; gosu dev /usr/local/bin/sync.sh 2>&1 | tee -a "$1"' sync "$LOG" &
+    SYNC_PID=$!
+    # A signal that lands before the pid is stored finds nothing to kill.
+    if [ -n "$STOPPING" ]; then
+        kill -TERM -- "-$SYNC_PID" 2>/dev/null || true
+    fi
+    if ! wait "$SYNC_PID" && [ -z "$STOPPING" ]; then
+        echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] sync cycle failed — will retry" | tee -a "$LOG"
+    fi
+    SYNC_PID=
+    if [ -n "$STOPPING" ]; then
+        break
     fi
     elapsed=$(( $(date +%s) - cycle_start ))
     remain=$(( INTERVAL - elapsed ))
@@ -85,8 +115,12 @@ while kill -0 "$DOLT_PID" 2>/dev/null; do
     fi
     sleep "$remain" &
     SLEEP_PID=$!
+    if [ -n "$STOPPING" ]; then
+        kill "$SLEEP_PID" 2>/dev/null || true
+    fi
     wait "$SLEEP_PID" || true
     SLEEP_PID=
 done
 
 wait "$DOLT_PID" || true
+wait || true

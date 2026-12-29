@@ -1,11 +1,14 @@
 .env
+# make setup builds .env in a temp file next to it; the token must not be committed.
+.env.*
+!.env.example
 .ssh/
 *.swp
 LOCK
 
 # Live databases and server runtime. The backup is backups/<database>.sql, written by bin/sync.sh and committed in a private fork.
 /data/*
-!/data/config.yaml
+!/data/.gitkeep
 
 # A .dolt directory at the repo root.
 /.dolt/

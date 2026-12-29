@@ -1,5 +1,5 @@
 #!/bin/bash
-# List databases, list their issues, count them, rename one, drop one after the name is typed, or restore from backups/.
+# List databases, list their issues, count them, rename one after confirmation, drop one after the name is typed, or restore from backups/.
 
 set -u
 
@@ -13,12 +13,12 @@ Usage:
   databases.sh issues [--no-color] [database]
   databases.sh stats [--no-color]
   databases.sh purge <database>
-  databases.sh rename
+  databases.sh rename <database> <new name> [repository]
   databases.sh restore [database]
 
 Issue lines use color in a terminal. --no-color, or a set NO_COLOR variable, prints plain text.
 purge drops one database and its backup. Type that database's name when asked.
-rename asks which database, the new name, and an optional repository. Confirmation defaults to no.
+rename adds the beads_ prefix to the new name when it is missing, asks for confirmation, which defaults to no, then stops the server while it renames.
 restore loads a database from backups/<database>.sql; without a name, every backup the server is not serving.
 EOF
 }
@@ -79,43 +79,42 @@ ask() {
     printf '%s' "$reply"
 }
 
-upper() {
-    printf '%s' "$1" | tr '[:lower:]' '[:upper:]'
-}
-
-paint() {
-    local code=$1 text=$2
-    if [ "$use_color" -eq 1 ]; then
-        printf '\033[%sm%s\033[0m' "$code" "$text"
-    else
-        printf '%s' "$text"
-    fi
-}
-
-status_sgr() {
-    case "$1" in
-        open) printf '93' ;;
-        in_progress) printf '94' ;;
-        blocked) printf '91' ;;
-        closed) printf '92' ;;
-        *) printf '97' ;;
-    esac
-}
-
-user_databases() {
-    local dbs db
-    dbs=$(mysql_q -e "SHOW DATABASES") || return 1
-    while IFS= read -r db || [ -n "$db" ]; do
+# One line per Beads database: name, issue prefix, repository ("—" when none).
+database_rows() {
+    local schemas line db has_config has_routes has_mtimes q sql="" repo
+    schemas=$(mysql_q -e "SELECT s.schema_name, COALESCE(SUM(t.table_name='config'), 0), COALESCE(SUM(t.table_name='routes'), 0), COALESCE(SUM(t.table_name='repo_mtimes'), 0) FROM information_schema.schemata s LEFT JOIN information_schema.tables t ON t.table_schema = s.schema_name AND t.table_name IN ('config', 'routes', 'repo_mtimes') GROUP BY s.schema_name ORDER BY s.schema_name") || return 1
+    while IFS=$'\t' read -r db has_config has_routes has_mtimes; do
         [ -n "$db" ] || continue
         if is_system "$db"; then
             continue
         fi
-        if ! is_beads "$db"; then
+        if [ "$has_config" = 0 ]; then
             echo "skipping: $db" >&2
             continue
         fi
-        printf '%s\n' "$db"
-    done <<< "$dbs"
+        q=$(quote_ident "$db")
+        repo="(SELECT value FROM $q.config WHERE \`key\`='sync.remote' LIMIT 1), (SELECT value FROM $q.config WHERE \`key\`='github.repo' LIMIT 1), (SELECT value FROM $q.config WHERE \`key\`='gitlab.repo' LIMIT 1), (SELECT url FROM $q.dolt_remotes WHERE name='origin' LIMIT 1)"
+        if [ "$has_routes" != 0 ]; then
+            repo="$repo, (SELECT path FROM $q.routes LIMIT 1)"
+        fi
+        if [ "$has_mtimes" != 0 ]; then
+            repo="$repo, (SELECT repo_path FROM $q.repo_mtimes LIMIT 1)"
+        fi
+        [ -z "$sql" ] || sql="$sql UNION ALL "
+        sql="$sql SELECT '$(sql_literal "$db")', COALESCE((SELECT value FROM $q.config WHERE \`key\`='issue_prefix' LIMIT 1), ''), COALESCE(NULLIF(COALESCE($repo), ''), '—')"
+    done <<< "$schemas"
+    [ -n "$sql" ] || return 0
+    mysql_q -e "$sql" | while IFS=$'\t' read -r db prefix repo; do
+        if [ -z "$prefix" ]; then
+            echo "skipping: $db" >&2
+            continue
+        fi
+        printf '%s\t%s\t%s\n' "$db" "$prefix" "$repo"
+    done
+}
+
+user_databases() {
+    database_rows | cut -f1
 }
 
 config_value() {
@@ -172,72 +171,63 @@ require_database() {
 
 cmd_list() {
     local db prefix repo
-    while IFS= read -r db; do
+    while IFS=$'\t' read -r db prefix repo; do
         [ -n "$db" ] || continue
-        prefix=$(prefix_of "$db")
-        repo=$(repo_of "$db")
         printf '%-24s %-12s %s\n' "$db" "$prefix" "$repo"
-    done < <(user_databases)
+    done < <(database_rows)
 }
 
-print_issue() {
-    local db=$1 id=$2 status=$3 priority=$4 type=$5 title=$6
-    local shown=$id
-    if [ -n "$db" ]; then
-        shown="$db/$id"
-    fi
-    printf '%s [%s][P%s](%s): %s\n' \
-        "$(paint 96 "$shown")" \
-        "$(paint "$(status_sgr "$status")" "$(upper "$status")")" \
-        "$priority" \
-        "$(paint 95 "$type")" \
-        "$title"
+# Names of the served databases that have an issues table, one per line.
+issue_databases() {
+    mysql_q -e "SELECT table_schema FROM information_schema.tables WHERE table_name='issues'"
+}
+
+# Reads rows of database, id, status, priority, type, title. An empty database prints the bare id.
+print_issues() {
+    awk -F '\t' -v color="$use_color" '
+        function paint(code, text) {
+            if (color == 1) return "\033[" code "m" text "\033[0m"
+            return text
+        }
+        function status_sgr(status) {
+            if (status == "open") return 93
+            if (status == "in_progress") return 94
+            if (status == "blocked") return 91
+            if (status == "closed") return 92
+            return 97
+        }
+        {
+            shown = $2
+            if ($1 != "") shown = $1 "/" $2
+            printf "%s [%s][P%s](%s): %s\n", paint(96, shown), paint(status_sgr($3), toupper($3)), $4, paint(95, $5), $6
+        }
+    '
 }
 
 cmd_issues() {
-    local only=${1:-} db prefix err rows line id status priority type title
+    local only=${1:-} dbs db have label sql=""
     if [ -n "$only" ]; then
         require_database "$only"
+        dbs=$only
+    else
+        dbs=$(user_databases)
     fi
+    have=$(issue_databases) || exit 1
     while IFS= read -r db; do
         [ -n "$db" ] || continue
-        if [ -n "$only" ] && [ "$db" != "$only" ]; then
+        if ! printf '%s\n' "$have" | grep -Fxq "$db"; then
+            echo "# $db $(prefix_of "$db")"
+            echo "no issues table"
             continue
         fi
-        err=$(mktemp)
-        if ! rows=$(mysql_q --database="$db" -e "SELECT id, status, priority, issue_type, REPLACE(REPLACE(title, CHAR(9), ' '), CHAR(10), ' ') FROM issues ORDER BY id" 2>"$err"); then
-            prefix=$(prefix_of "$db")
-            echo "# $db $prefix"
-            echo "no issues table: $(head -n 1 "$err")"
-            rm -f "$err"
-            continue
+        label="'$(sql_literal "$db")'"
+        if [ -n "$only" ]; then
+            label="''"
         fi
-        rm -f "$err"
-        if [ -z "$rows" ]; then
-            continue
-        fi
-        while IFS= read -r line; do
-            IFS=$'\t' read -r id status priority type title <<<"$line"
-            if [ -z "$only" ]; then
-                print_issue "$db" "$id" "$status" "$priority" "$type" "$title"
-            else
-                print_issue "" "$id" "$status" "$priority" "$type" "$title"
-            fi
-        done <<<"$rows"
-    done < <(user_databases)
-}
-
-append_counts() {
-    local db=$1 kind=$2 rows=$3 line key count
-    [ -n "$rows" ] || return 0
-    while IFS= read -r line; do
-        [ -n "$line" ] || continue
-        IFS=$'\t' read -r key count <<<"$line"
-        if [ "$kind" = status ]; then
-            key=$(upper "$key")
-        fi
-        printf '%s\t%s\t%s\t%s\n' "$db" "$kind" "$key" "$count" >> "$stats_file"
-    done <<<"$rows"
+        sql="$sql SELECT $label, id, status, priority, issue_type, REPLACE(REPLACE(title, CHAR(9), ' '), CHAR(10), ' ') FROM $(quote_ident "$db").issues ORDER BY id;"
+    done <<< "$dbs"
+    [ -n "$sql" ] || return 0
+    mysql_q -e "$sql" | print_issues
 }
 
 print_stats_table() {
@@ -402,24 +392,22 @@ print_stats_table() {
 }
 
 cmd_stats() {
-    local db err status_rows priority_rows total
-    stats_file=$(mktemp)
+    local dbs db have q label sql=""
+    dbs=$(user_databases)
+    have=$(issue_databases) || exit 1
     while IFS= read -r db; do
         [ -n "$db" ] || continue
-        err=$(mktemp)
-        if ! status_rows=$(mysql_q --database="$db" -e "SELECT status, COUNT(*) FROM issues GROUP BY status" 2>"$err"); then
-            echo "$db: no issues table: $(head -n 1 "$err")" >&2
-            rm -f "$err"
+        if ! printf '%s\n' "$have" | grep -Fxq "$db"; then
+            echo "$db: no issues table" >&2
             continue
         fi
-        rm -f "$err"
-        priority_rows=$(mysql_q --database="$db" -e "SELECT priority, COUNT(*) FROM issues GROUP BY priority")
-        total=$(mysql_q --database="$db" -e "SELECT COUNT(*) FROM issues")
-        total=${total%%$'\n'*}
-        append_counts "$db" status "$status_rows"
-        append_counts "$db" priority "$priority_rows"
-        printf '%s\ttotal\ttotal\t%s\n' "$db" "$total" >> "$stats_file"
-    done < <(user_databases)
+        q=$(quote_ident "$db")
+        label="'$(sql_literal "$db")'"
+        sql="$sql SELECT $label, 'status', UPPER(status), COUNT(*) FROM $q.issues GROUP BY status; SELECT $label, 'priority', priority, COUNT(*) FROM $q.issues GROUP BY priority; SELECT $label, 'total', 'total', COUNT(*) FROM $q.issues;"
+    done <<< "$dbs"
+    [ -n "$sql" ] || return 0
+    stats_file=$(mktemp)
+    mysql_q -e "$sql" > "$stats_file"
     print_stats_table
     rm -f "$stats_file"
 }
@@ -432,27 +420,42 @@ set_repository() {
 
 rename_dump() {
     local from=$1 to=$2 first
-    IFS= read -r first < "$ROOT/backups/$from.sql"
+    IFS= read -r first < "$backups/$from.sql"
     {
         printf '%s\n' "${first//\`$from\`/\`$to\`}"
-        tail -n +2 "$ROOT/backups/$from.sql"
-    } > "$ROOT/backups/$to.sql"
-    rm -f "$ROOT/backups/$from.sql"
+        tail -n +2 "$backups/$from.sql"
+    } > "$backups/$to.sql"
+    rm -f "$backups/$from.sql"
+}
+
+# The host side of a mount, resolved by compose so .env and the shell count the same way as for the mount.
+host_dir() {
+    local name=$1 fallback=$2 env dir
+    env=$(docker compose config --environment) || return 1
+    dir=$(printf '%s\n' "$env" | sed -n "s/^$name=//p")
+    printf '%s\n' "${dir:-$fallback}"
+}
+
+data_dir() {
+    host_dir DOLT_DATA_DIR "$ROOT/data"
+}
+
+backups_dir() {
+    local repo
+    repo=$(host_dir BACKUP_REPO_DIR "$ROOT") || return 1
+    printf '%s\n' "${repo%/}/backups"
 }
 
 cmd_rename() {
-    local from to current repo answer i confirm_repo=""
-    echo
-    cmd_list
-    echo
-    from=$(ask "Database: ")
-    if [ -z "$from" ]; then
-        echo "Not renamed." >&2
+    local from=${1:-} to=${2:-} repo=${3:-} served answer i data
+    if [ -z "$from" ] || [ -z "$to" ]; then
+        echo "Usage: make db-rename FROM=<database> TO=<new name> [REPO=<url>]" >&2
         exit 1
     fi
-    require_database "$from"
-    to=$(ask "New name: ")
-    if [ -z "$to" ] || is_system "$to" || [ "$to" = "." ] || [ "$to" = ".." ] || [[ "$to" == */* ]]; then
+    if [[ "$to" != beads_* ]]; then
+        to="beads_$to"
+    fi
+    if [ "$to" = "beads_" ] || is_system "$to" || [ "$to" = "." ] || [ "$to" = ".." ] || [[ "$to" == */* ]]; then
         echo "Refusing destination name '$to'." >&2
         exit 1
     fi
@@ -460,25 +463,23 @@ cmd_rename() {
         echo "Database $from is already named $to." >&2
         exit 1
     fi
-    if user_databases | grep -Fxq "$to"; then
+    served=$(mysql_q -e "SHOW DATABASES") || exit 1
+    data=$(data_dir) || exit 1
+    backups=$(backups_dir) || exit 1
+    if ! printf '%s\n' "$served" | grep -Fxq "$from"; then
+        echo "Database $from was not found. See make list." >&2
+        exit 1
+    fi
+    if printf '%s\n' "$served" | grep -Fxq "$to" || [ -e "$data/$to" ]; then
         echo "Database $to already exists." >&2
         exit 1
     fi
-    if [ ! -d "$ROOT/data/$from" ]; then
-        echo "Database $from has no directory under data/." >&2
+    if [ ! -d "$data/$from" ]; then
+        echo "Database $from has no directory under $data." >&2
         exit 1
     fi
-    current=$(repo_of "$from")
-    if [ "$current" = "—" ]; then
-        repo=$(ask "Repository (empty to skip): ")
-    else
-        repo=$(ask "Repository [$current]: ")
-    fi
-    if [ -n "$repo" ] && [ "$repo" != "$current" ]; then
-        confirm_repo="$repo"
-    fi
-    if [ -n "$confirm_repo" ]; then
-        answer=$(ask "Rename $from to $to and repository to $confirm_repo? [y/N] ")
+    if [ -n "$repo" ]; then
+        answer=$(ask "Rename $from to $to and set its repository to $repo? [y/N] ")
     else
         answer=$(ask "Rename $from to $to? [y/N] ")
     fi
@@ -491,12 +492,12 @@ cmd_rename() {
         echo "Could not stop the server. Not renamed." >&2
         exit 1
     fi
-    if [ -e "$ROOT/data/$to" ] || ! mv "$ROOT/data/$from" "$ROOT/data/$to"; then
+    if [ -e "$data/$to" ] || ! mv "$data/$from" "$data/$to"; then
         docker compose start >/dev/null
         echo "Rename failed. The server was started again." >&2
         exit 1
     fi
-    if [ -f "$ROOT/backups/$from.sql" ]; then
+    if [ -f "$backups/$from.sql" ]; then
         rename_dump "$from" "$to"
     fi
     echo "Starting the server."
@@ -506,11 +507,9 @@ cmd_rename() {
     fi
     for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
         if mysql_q -e "SHOW DATABASES" 2>/dev/null | grep -Fxq "$to"; then
-            if [ -n "$confirm_repo" ]; then
-                if ! set_repository "$to" "$confirm_repo"; then
-                    echo "Renamed $from to $to, but the repository was not saved." >&2
-                    exit 1
-                fi
+            if [ -n "$repo" ] && ! set_repository "$to" "$repo"; then
+                echo "Renamed $from to $to, but the repository was not saved." >&2
+                exit 1
             fi
             echo "Renamed $from to $to."
             return 0
@@ -522,12 +521,14 @@ cmd_rename() {
 }
 
 cmd_purge() {
-    local db=${1:-} answer drop_sql
+    local db=${1:-} answer drop_sql data
     if [ -z "$db" ]; then
         echo "Usage: make purge DB=<database>" >&2
         exit 1
     fi
     require_database "$db"
+    data=$(data_dir) || exit 1
+    backups=$(backups_dir) || exit 1
     printf 'Type %s to drop it: ' "$db"
     IFS= read -r answer || true
     answer=${answer%$'\r'}
@@ -537,23 +538,23 @@ cmd_purge() {
     fi
     printf -v drop_sql 'DROP DATABASE %s' "$(quote_ident "$db")"
     mysql_q -e "$drop_sql"
-    # Dolt keeps a copy under data/.dolt_dropped_databases. Remove that copy
+    # Dolt keeps a copy under .dolt_dropped_databases. Remove that copy
     # so the next sync does not commit the database that was just dropped.
-    rm -rf "$ROOT/data/.dolt_dropped_databases/$db" "$ROOT/data/.dolt_dropped_databases/$db.backup."* "$ROOT/backups/$db.sql"
+    rm -rf "$data/.dolt_dropped_databases/$db" "$data/.dolt_dropped_databases/$db.backup."* "$backups/$db.sql"
     echo "Dropped $db."
 }
 
 restore_one() {
     local db=$1
-    if [ ! -f "$ROOT/backups/$db.sql" ]; then
-        echo "No backup for $db under backups/." >&2
+    if [ ! -f "$backups/$db.sql" ]; then
+        echo "No backup for $db under $backups." >&2
         return 1
     fi
     if user_databases | grep -Fxq "$db"; then
         echo "Database $db is already served. Not restored." >&2
         return 1
     fi
-    if ! docker compose exec -T dolt mysql --protocol=TCP -h 127.0.0.1 -P 3307 -u root < "$ROOT/backups/$db.sql"; then
+    if ! docker compose exec -T dolt mysql --protocol=TCP -h 127.0.0.1 -P 3307 -u root < "$backups/$db.sql"; then
         echo "Could not restore $db." >&2
         return 1
     fi
@@ -562,12 +563,13 @@ restore_one() {
 
 cmd_restore() {
     local db=${1:-} file served failed=0
+    backups=$(backups_dir) || exit 1
     if [ -n "$db" ]; then
         restore_one "$db" || exit 1
         return 0
     fi
     served=$(user_databases)
-    for file in "$ROOT"/backups/*.sql; do
+    for file in "$backups"/*.sql; do
         [ -f "$file" ] || continue
         db=$(basename "$file" .sql)
         if printf '%s\n' "$served" | grep -Fxq "$db"; then
@@ -584,7 +586,7 @@ case "$cmd" in
     issues) cmd_issues "${2:-}" ;;
     stats) cmd_stats ;;
     purge) cmd_purge "${2:-}" ;;
-    rename) cmd_rename ;;
+    rename) cmd_rename "${2:-}" "${3:-}" "${4:-}" ;;
     restore) cmd_restore "${2:-}" ;;
     *) usage >&2; exit 1 ;;
 esac

@@ -2,16 +2,23 @@
 #
 # Back up the running dolt server.
 #   1. Commit each database through the SQL server (the CLI cannot lock a
-#      database the server already has open), dump it as SQL text into
-#      backups/<database>.sql, then garbage-collect it.
+#      database the server already has open) and dump it as SQL text into
+#      backups/<database>.sql if it changed since the last dump.
 #   2. Commit the git working tree if it is dirty.
 #   3. Push to origin only when local main is ahead; never force-push.
+#   4. Pack git's loose objects once they pile up.
 # A failed cycle exits non-zero so the caller retries.
 
 set -u
 
 NOW=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 LOCK=/tmp/dolt-sync.lock
+STATE_DIR=/data/.sync
+# Every changed dump stays in .git as a loose object of a few MB, and git packs
+# them on its own only at 6700 objects. Pack past this size in KiB, at most once
+# per interval in seconds.
+LOOSE_LIMIT=65536
+PACK_INTERVAL=21600
 failed=0
 
 exec 9>"$LOCK"
@@ -44,8 +51,8 @@ if [ -n "${GITHUB_TOKEN:-}" ]; then
     export GIT_CONFIG_KEY_1=url.https://github.com/.insteadOf GIT_CONFIG_VALUE_1=ssh://git@github.com/
 fi
 
-# Packing ~100 MB dumps with git's defaults gets pack-objects killed for lack of memory.
-git_pack=(-c pack.threads=1 -c pack.windowMemory=256m)
+# windowMemory is per thread. Unbounded, ~100 MB dumps get pack-objects killed for lack of memory.
+git_pack=(-c pack.threads=4 -c pack.windowMemory=256m)
 
 mysql_q() {
     mysql --protocol=TCP -h 127.0.0.1 -P 3307 -u root -N --batch "$@"
@@ -56,12 +63,6 @@ is_system() {
         information_schema|mysql|performance_schema|sys) return 0 ;;
         *) return 1 ;;
     esac
-}
-
-is_beads() {
-    local db=$1 found
-    found=$(mysql_q --database="$db" -e "SELECT 1 FROM config WHERE \`key\`='issue_prefix' LIMIT 1" 2>/dev/null || true)
-    [ -n "$found" ]
 }
 
 readme_cell() {
@@ -76,24 +77,118 @@ readme_cell() {
     printf '%s' "$value"
 }
 
-database_link() {
-    local db=$1 value sql
-    local -a queries=(
-        "SELECT value FROM config WHERE \`key\`='sync.remote' LIMIT 1"
-        "SELECT value FROM config WHERE \`key\`='github.repo' LIMIT 1"
-        "SELECT value FROM config WHERE \`key\`='gitlab.repo' LIMIT 1"
-        "SELECT url FROM dolt_remotes WHERE name='origin' LIMIT 1"
-        "SELECT path FROM routes LIMIT 1"
-        "SELECT repo_path FROM repo_mtimes LIMIT 1"
-    )
-    for sql in "${queries[@]}"; do
-        value=$(mysql_q --database="$db" -e "$sql" 2>/dev/null || true)
-        value=${value%%$'\n'*}
-        if [ -n "$value" ]; then
-            printf '%s' "$value"
-            return
+sql_ident() {
+    local name=$1
+    name=${name//\`/\`\`}
+    printf '`%s`' "$name"
+}
+
+sql_string() {
+    local value=$1
+    value=${value//\\/\\\\}
+    value=${value//\'/\'\'}
+    printf "'%s'" "$value"
+}
+
+# Rows carry several values in one column: split on tabs, empty values would collapse.
+SEP=$'\x1f'
+db_names=()
+declare -A db_prefix=() db_link=() db_pending=() db_hash=()
+db_complete=1
+
+load_databases() {
+    local err out db has_config has_routes has_mtimes q link sql="" beads prefix pending
+    local -a served=() wanted=()
+    local -A tables=() seen=()
+    db_names=()
+    db_prefix=()
+    db_link=()
+    db_pending=()
+    db_complete=1
+
+    err=$(mktemp)
+    if ! out=$(mysql_q -e "SHOW DATABASES; SELECT table_schema, SUM(table_name='config'), SUM(table_name='routes'), SUM(table_name='repo_mtimes') FROM information_schema.tables WHERE table_name IN ('config', 'routes', 'repo_mtimes') GROUP BY table_schema" 2>"$err"); then
+        echo "[$NOW] dolt: cannot list databases: $(cat "$err")"
+        rm -f "$err"
+        failed=1
+        db_complete=0
+        return 1
+    fi
+
+    while IFS=$'\t' read -r db has_config has_routes has_mtimes || [ -n "$db" ]; do
+        [ -n "$db" ] || continue
+        if [ -z "$has_config" ]; then
+            served+=("$db")
+        else
+            tables[$db]="$has_config $has_routes $has_mtimes"
+        fi
+    done <<< "$out"
+
+    for db in "${served[@]}"; do
+        if is_system "$db"; then
+            continue
+        fi
+        read -r has_config has_routes has_mtimes <<< "${tables[$db]:-0 0 0}"
+        if [ "$has_config" = 0 ]; then
+            echo "skipping: $db" >&2
+            continue
+        fi
+        q=$(sql_ident "$db")
+        link="NULLIF((SELECT value FROM $q.config WHERE \`key\`='sync.remote' LIMIT 1), ''), NULLIF((SELECT value FROM $q.config WHERE \`key\`='github.repo' LIMIT 1), ''), NULLIF((SELECT value FROM $q.config WHERE \`key\`='gitlab.repo' LIMIT 1), ''), NULLIF((SELECT url FROM $q.dolt_remotes WHERE name='origin' LIMIT 1), '')"
+        if [ "$has_routes" != 0 ]; then
+            link="$link, NULLIF((SELECT path FROM $q.routes LIMIT 1), '')"
+        fi
+        if [ "$has_mtimes" != 0 ]; then
+            link="$link, NULLIF((SELECT repo_path FROM $q.repo_mtimes LIMIT 1), '')"
+        fi
+        sql="${sql}SELECT CONCAT_WS(CHAR(31), $(sql_string "$db"), (SELECT COUNT(*) FROM $q.config WHERE \`key\`='issue_prefix'), COALESCE((SELECT value FROM $q.config WHERE \`key\`='issue_prefix' LIMIT 1), ''), COALESCE($link, ''), (SELECT COUNT(*) FROM $q.dolt_status));"$'\n'
+        wanted+=("$db")
+    done
+    if [ "${#wanted[@]}" -eq 0 ]; then
+        rm -f "$err"
+        return 0
+    fi
+
+    # From stdin with --force each database is its own statement, so one that fails costs only its own row.
+    out=$(printf '%s' "$sql" | mysql_q --force 2>"$err") || true
+    while IFS=$SEP read -r db beads prefix link pending || [ -n "$db" ]; do
+        [ -n "$db" ] || continue
+        seen[$db]=1
+        if [ "$beads" = 0 ]; then
+            echo "skipping: $db" >&2
+            continue
+        fi
+        db_names+=("$db")
+        db_prefix[$db]=$prefix
+        db_link[$db]=$link
+        db_pending[$db]=$pending
+    done <<< "$out"
+
+    for db in "${wanted[@]}"; do
+        if [ -z "${seen[$db]:-}" ]; then
+            echo "[$NOW] dolt: $db status failed: $(grep '^ERROR' "$err" | tr '\n' ' ')"
+            failed=1
+            db_complete=0
         fi
     done
+    rm -f "$err"
+}
+
+load_hashes() {
+    local db hash sql="" out
+    db_hash=()
+    if [ "${#db_names[@]}" -eq 0 ]; then
+        return 0
+    fi
+    # DATABASE() names the row: after a failed USE the next SELECT still runs, in the database before it.
+    for db in "${db_names[@]}"; do
+        sql="${sql}USE $(sql_ident "$db");"$'\n'"SELECT CONCAT_WS(CHAR(31), DATABASE(), DOLT_HASHOF_DB());"$'\n'
+    done
+    out=$(printf '%s' "$sql" | mysql_q --force 2>/dev/null) || true
+    while IFS=$SEP read -r db hash || [ -n "$db" ]; do
+        [ -n "$db" ] || continue
+        db_hash[$db]=$hash
+    done <<< "$out"
 }
 
 update_readme_databases() {
@@ -101,39 +196,23 @@ update_readme_databases() {
     local start="<!-- databases:start -->"
     local end="<!-- databases:end -->"
     [ -f "$readme" ] || return 0
-    grep -q "$start" "$readme" || return 0
+    # Both marker lines: without the end marker the awk below drops the rest of the file.
+    grep -qxF -- "$start" "$readme" || return 0
+    grep -qxF -- "$end" "$readme" || return 0
+    [ "$db_complete" -eq 1 ] || return 0
 
-    local err dbs db prefix link rows line blockfile updated
-    err=$(mktemp)
-    if ! dbs=$(mysql_q -e "SHOW DATABASES" 2>"$err"); then
-        echo "[$NOW] readme: cannot list databases: $(cat "$err")"
-        rm -f "$err"
-        failed=1
-        return
-    fi
-    rm -f "$err"
-
+    local db prefix rows line blockfile updated
     rows=""
-    while IFS= read -r db || [ -n "$db" ]; do
-        [ -n "$db" ] || continue
-        if is_system "$db"; then
-            continue
-        fi
-        if ! is_beads "$db"; then
-            echo "skipping: $db" >&2
-            continue
-        fi
-        prefix=$(mysql_q --database="$db" -e "SELECT value FROM config WHERE \`key\`='issue_prefix' LIMIT 1" 2>/dev/null || true)
-        prefix=${prefix%%$'\n'*}
-        link=$(database_link "$db")
+    for db in "${db_names[@]}"; do
+        prefix=${db_prefix[$db]}
         if [ -n "$prefix" ]; then
             prefix="\`$(readme_cell "$prefix")\`"
         else
             prefix=$(readme_cell "")
         fi
-        line="| \`$db\` | $prefix | $(readme_cell "$link") |"
+        line="| \`$db\` | $prefix | $(readme_cell "${db_link[$db]}") |"
         rows="${rows}${line}"$'\n'
-    done <<< "$dbs"
+    done
 
     blockfile=$(mktemp)
     {
@@ -200,8 +279,19 @@ compact_dump() {
     '
 }
 
-backup_dolt() {
-    local db=$1 tmp out
+# What the backup was made from and what it holds. The script's own checksum is in
+# it so that a change to the dump format dumps every database again.
+dump_state() {
+    local db=$1 hash=$2
+    [ -n "$hash" ] && [ -f "/repo/backups/$db.sql" ] || return 1
+    printf '%s %s %s\n' "$hash" "$(sha256sum < "$0")" "$(sha256sum < "/repo/backups/$db.sql")"
+}
+
+dump_dolt() {
+    local db=$1 hash=$2 tmp out state
+    if state=$(dump_state "$db" "$hash") && [ "$state" = "$(cat "$STATE_DIR/$db.dump" 2>/dev/null)" ]; then
+        return
+    fi
     tmp=$(mktemp -d)
     # One row per INSERT line, so git stores only the rows that changed.
     if ! out=$(cd "/data/$db" && dolt dump -r sql --no-batch -fn "$tmp/dump.sql" 2>&1); then
@@ -217,57 +307,46 @@ backup_dolt() {
         return
     fi
     mkdir -p /repo/backups
-    mv "$tmp/compact.sql" "/repo/backups/$db.sql"
-    rm -rf "$tmp"
-    if ! out=$(mysql_q --database="$db" -e "CALL DOLT_GC();" 2>&1); then
-        echo "[$NOW] dolt: $db gc failed: $out"
-        failed=1
-    fi
-}
-
-flush_dolt() {
-    local err dbs db out
-    err=$(mktemp)
-    if ! dbs=$(mysql_q -e "SHOW DATABASES" 2>"$err"); then
-        echo "[$NOW] dolt: cannot list databases: $(cat "$err")"
-        rm -f "$err"
+    if ! mv "$tmp/compact.sql" "/repo/backups/$db.sql"; then
+        echo "[$NOW] dolt: $db backup could not be written"
+        rm -rf "$tmp"
         failed=1
         return
     fi
-    rm -f "$err"
+    rm -rf "$tmp"
+    if state=$(dump_state "$db" "$hash"); then
+        printf '%s\n' "$state" > "$STATE_DIR/$db.dump"
+    fi
+    dumped="${dumped} ${db}"
+}
 
-    local committed=""
-    while IFS= read -r db || [ -n "$db" ]; do
-        [ -n "$db" ] || continue
-        if is_system "$db"; then
-            continue
-        fi
-        if ! is_beads "$db"; then
-            echo "skipping: $db" >&2
-            continue
-        fi
-
+flush_dolt() {
+    local db out committed="" dumped=""
+    for db in "${db_names[@]}"; do
         # DOLT_COMMIT on a clean database is an error and spams the server log.
-        if ! pending=$(mysql_q --database="$db" -e "SELECT COUNT(*) FROM dolt_status;" 2>&1); then
-            echo "[$NOW] dolt: $db status failed: $pending"
-            failed=1
+        if [ "${db_pending[$db]}" = "0" ]; then
             continue
         fi
-        if [ "$pending" != "0" ]; then
-            mysql_q --database="$db" -e "CALL DOLT_ADD('-A');" >/dev/null 2>&1 || true
-            if out=$(mysql_q --database="$db" -e "CALL DOLT_COMMIT('-am', 'auto-sync: $NOW');" 2>&1); then
-                committed="${committed} ${db}"
-            elif ! printf '%s' "$out" | grep -qiE 'nothing to commit|no changes'; then
-                echo "[$NOW] dolt: $db commit failed: $out"
-                failed=1
-            fi
+        mysql_q --database="$db" -e "CALL DOLT_ADD('-A');" >/dev/null 2>&1 || true
+        if out=$(mysql_q --database="$db" -e "CALL DOLT_COMMIT('-am', 'auto-sync: $NOW');" 2>&1); then
+            committed="${committed} ${db}"
+        elif ! printf '%s' "$out" | grep -qiE 'nothing to commit|no changes'; then
+            echo "[$NOW] dolt: $db commit failed: $out"
+            failed=1
         fi
+    done
 
-        backup_dolt "$db"
-    done <<< "$dbs"
+    # Read before the dumps: a write during one then shows up as a change next cycle.
+    load_hashes
+    for db in "${db_names[@]}"; do
+        dump_dolt "$db" "${db_hash[$db]:-}"
+    done
 
     if [ -n "$committed" ]; then
         echo "[$NOW] dolt committed:${committed}"
+    fi
+    if [ -n "$dumped" ]; then
+        echo "[$NOW] dolt dumped:${dumped}"
     fi
 }
 
@@ -287,6 +366,7 @@ git_sync() {
     if [ -n "$status" ]; then
         local oversized="" path bytes
         while IFS= read -r -d '' path; do
+            [ -f "$path" ] || continue
             bytes=$(wc -c < "$path" 2>/dev/null || echo 0)
             bytes=${bytes//[[:space:]]/}
             if [ "${bytes:-0}" -ge 100000000 ]; then
@@ -301,6 +381,22 @@ ${path} (${bytes} bytes)"
         fi
         echo "[$NOW] git: committing"
         git add -A
+        # A host git command that rewrites the index while add reads it makes add see no
+        # tracked files. It then leaves out every tracked file .gitignore matches, and
+        # the commit would delete them.
+        local lost=""
+        while IFS= read -r -d '' path; do
+            if [ -e "$path" ]; then
+                lost="${lost}
+${path}"
+            fi
+        done < <(git diff --cached --no-renames --diff-filter=D --name-only -z | git check-ignore --no-index --stdin -z 2>/dev/null)
+        if [ -n "$lost" ]; then
+            git reset -q
+            echo "[$NOW] git: not committing (will retry). The index lost ignored files that still exist:${lost}"
+            failed=1
+            return
+        fi
         if ! git commit -m "auto-sync: $NOW"; then
             echo "[$NOW] git: commit failed"
             failed=1
@@ -381,12 +477,38 @@ ${path} (${bytes} bytes)"
     echo "[$NOW] git: push done"
 }
 
+git_compact() {
+    cd /repo || return 0
+    local loose last out
+    loose=$(git count-objects -v 2>/dev/null | sed -n 's/^size: //p')
+    if [ -z "$loose" ] || [ "$loose" -lt "$LOOSE_LIMIT" ]; then
+        return 0
+    fi
+    last=$(stat -c %Y "$STATE_DIR/.git-pack" 2>/dev/null || echo 0)
+    if [ $(( $(date +%s) - last )) -lt "$PACK_INTERVAL" ]; then
+        return 0
+    fi
+    touch "$STATE_DIR/.git-pack"
+    echo "[$NOW] git: packing $(( loose / 1024 )) MB of loose objects"
+    if ! out=$(git "${git_pack[@]}" gc --quiet 2>&1); then
+        echo "[$NOW] git: gc failed: $out"
+        failed=1
+    fi
+}
+
+mkdir -p "$STATE_DIR"
+
 if [ "${1:-}" = "--readme-databases" ]; then
-    update_readme_databases
+    if load_databases; then
+        update_readme_databases
+    fi
     exit 0
 fi
 
-flush_dolt
-update_readme_databases
+if load_databases; then
+    flush_dolt
+    update_readme_databases
+fi
 git_sync
+git_compact
 exit "$failed"

@@ -1,18 +1,50 @@
 services:
   dolt:
-    container_name: beads_dolt
+    container_name: ${CONTAINER_NAME:-beads_dolt}
     build: .
+    restart: unless-stopped
     user: root
     ports:
-      - "3307:3307"
+      - "${DOLT_BIND_ADDRESS:-127.0.0.1}:${DOLT_PORT:-3307}:3307"
     volumes:
-      - ./data:/data
-      - .:/repo
-      - .ssh:/home/dev/.ssh
-      - ./bin/entrypoint.sh:/usr/local/bin/entrypoint.sh:ro
-      - ./bin/sync.sh:/usr/local/bin/sync.sh:ro
+      # No create_host_path: with the partition unmounted, start must fail
+      # instead of writing to an empty directory on the root disk.
+      - type: bind
+        source: ${DOLT_DATA_DIR:-./data}
+        target: /data
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${BACKUP_REPO_DIR:-.}
+        target: /repo
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${SSH_DIR:-./.ssh}
+        target: /home/dev/.ssh
+        bind:
+          create_host_path: true
+      # No create_host_path: a missing script must fail the start instead of
+      # becoming an empty directory.
+      - type: bind
+        source: ${ENTRYPOINT_SCRIPT:-./bin/entrypoint.sh}
+        target: /usr/local/bin/entrypoint.sh
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${SYNC_SCRIPT:-./bin/sync.sh}
+        target: /usr/local/bin/sync.sh
+        read_only: true
+        bind:
+          create_host_path: false
+    tmpfs:
+      - /tmp:size=${TMP_SIZE:-2g},mode=1777
     env_file:
       - path: .env
         required: false
     environment:
       - SYNC_INTERVAL=${SYNC_INTERVAL:-1800}
+      - COMMIT_NAME=${COMMIT_NAME:-dev}
+      - COMMIT_EMAIL=${COMMIT_EMAIL:-dev@dolt.local}
+      - DOLT_LOGLEVEL=${DOLT_LOGLEVEL:-warning}
