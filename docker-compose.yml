@@ -27,13 +27,13 @@ services:
       # No create_host_path: a missing script must fail the start instead of
       # becoming an empty directory.
       - type: bind
-        source: ${ENTRYPOINT_SCRIPT:-./bin/entrypoint.sh}
+        source: ./bin/entrypoint.sh
         target: /usr/local/bin/entrypoint.sh
         read_only: true
         bind:
           create_host_path: false
       - type: bind
-        source: ${SYNC_SCRIPT:-./bin/sync.sh}
+        source: ./bin/sync.sh
         target: /usr/local/bin/sync.sh
         read_only: true
         bind:

@@ -213,8 +213,6 @@ make restore DB=<database>
 | `DOLT_DATA_DIR` | No | `./data` | Host directory for the live databases, such as `/var/lib/dolt/data` on a dedicated partition. It must exist and be writable by uid 1000, otherwise the server does not start. Changing it does not move existing databases. A directory inside this clone other than `./data` must be added to `.gitignore`, otherwise sync commits and pushes the databases. |
 | `BACKUP_REPO_DIR` | No | `.` | Host git repository that sync commits and pushes. It must be writable by uid 1000, otherwise sync cannot write the backups or commit. It holds `backups/<database>.sql`, and `make restore`, `make purge` and `make db-rename` use the backups there. A repository other than this clone gets the databases table only if its `README.md` has the `databases:start` and `databases:end` markers. |
 | `SSH_DIR` | No | `./.ssh` | Host directory with the SSH private key and `known_hosts` for Git and Dolt remotes. A directory inside this clone other than `./.ssh` must be added to `.gitignore`, otherwise sync commits and pushes the key. |
-| `ENTRYPOINT_SCRIPT` | No | `./bin/entrypoint.sh` | Host file that runs as the container's entrypoint. The server does not start when it is missing. |
-| `SYNC_SCRIPT` | No | `./bin/sync.sh` | Host file that runs as the sync. The server does not start when it is missing. |
 | `TMP_SIZE` | No | `2g` | Size of the container's `/tmp`, a RAM mount where sync prepares the dumps. |
 | `DOLT_BIND_ADDRESS` | No | `127.0.0.1` | Host address the server is published on. The server's `root` user has no password, so any other address, such as `0.0.0.0`, opens every database to the network. |
 | `DOLT_PORT` | No | `3307` | Host port the server is published on. Inside the container the server stays on `3307`. |
@@ -268,8 +266,8 @@ An existing install needs `make rebuild` after an update that changes the [`Dock
 | `DOLT_DATA_DIR`, or `./data` | `/data` | Live databases, not committed, with `config.yaml` and the sync log and state in `.sync` |
 | `BACKUP_REPO_DIR`, or `.` | `/repo` | Git repository, including the committed backups in `backups/` |
 | `SSH_DIR`, or `./.ssh` | `/home/dev/.ssh` | Optional SSH key and `known_hosts` for Git and Dolt remotes |
-| `ENTRYPOINT_SCRIPT`, or [`bin/entrypoint.sh`](bin/entrypoint.sh) | `/usr/local/bin/entrypoint.sh` | Process entrypoint, read-only |
-| `SYNC_SCRIPT`, or [`bin/sync.sh`](bin/sync.sh) | `/usr/local/bin/sync.sh` | Sync script, read-only |
+| [`bin/entrypoint.sh`](bin/entrypoint.sh) | `/usr/local/bin/entrypoint.sh` | Process entrypoint, read-only |
+| [`bin/sync.sh`](bin/sync.sh) | `/usr/local/bin/sync.sh` | Sync script, read-only |
 
 ## 🧱 Architecture
 

@@ -99,7 +99,7 @@ check() {
     case "$key" in
         GITHUB_TOKEN)
             if [[ "$value" =~ $re_space ]]; then echo "a token has no spaces"; fi ;;
-        DOLT_DATA_DIR|BACKUP_REPO_DIR|SSH_DIR|ENTRYPOINT_SCRIPT|SYNC_SCRIPT)
+        DOLT_DATA_DIR|BACKUP_REPO_DIR|SSH_DIR)
             if [ -z "$value" ]; then echo "a path is required"; fi ;;
         TMP_SIZE)
             if ! [[ "$value" =~ $re_size ]]; then echo "a size such as 512m or 2g"; fi ;;
@@ -125,7 +125,7 @@ check() {
 
 is_path() {
     case "$1" in
-        DOLT_DATA_DIR|BACKUP_REPO_DIR|SSH_DIR|ENTRYPOINT_SCRIPT|SYNC_SCRIPT) return 0 ;;
+        DOLT_DATA_DIR|BACKUP_REPO_DIR|SSH_DIR) return 0 ;;
     esac
     return 1
 }
@@ -319,12 +319,6 @@ done
 if [ -z "$(get GITHUB_TOKEN)" ] && [ "$key_found" -eq 0 ]; then
     note "No GITHUB_TOKEN and no id_ed25519, id_rsa or id_ecdsa in $ssh: the sync commits but does not push."
 fi
-
-for name in ENTRYPOINT_SCRIPT SYNC_SCRIPT; do
-    if [ ! -f "$(get "$name")" ]; then
-        note "$name: $(get "$name") is not a file. The server does not start without it."
-    fi
-done
 
 address=$(get DOLT_BIND_ADDRESS)
 if [ "$address" != 127.0.0.1 ] && [ "$address" != ::1 ]; then
